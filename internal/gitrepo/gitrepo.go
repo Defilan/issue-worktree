@@ -182,11 +182,25 @@ func (r *Repo) AddWorktree(dir, branch, startRef string, createBranch bool) erro
 }
 
 func (r *Repo) UnsetUpstream(branch string) error {
-	_, err := r.run("branch", "--unset-upstream", branch)
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no upstream configured") {
+	ref := "refs/heads/" + branch
+	out, err := r.run("for-each-ref", "--format=%(upstream)", ref)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) == "" {
 		return nil
 	}
-	return err
+	if _, err := r.run("branch", "--unset-upstream", branch); err != nil {
+		return err
+	}
+	out, err = r.run("for-each-ref", "--format=%(upstream)", ref)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("branch %s still has upstream %s", branch, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 // EnsureLocked locks the worktree idempotently; the reason names issue-worktree done.

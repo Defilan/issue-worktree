@@ -127,7 +127,7 @@ Templates are argv lists, not shell strings. `{issue}`, `{profile}`, `{branch}`,
 
 `--auto` starts the configured auto argv under a hidden supervisor in a new session and process group. State is written atomically to `<state_dir>/runs/<profile>/<issue>.json`; output goes to `<state_dir>/logs/<profile>/<issue>.log`. Lifecycle locks use `<state_dir>/locks/<profile>/<issue>.lock`. These directories use mode `0700` and files use mode `0600`.
 
-Open, auto startup, and `done` serialize on the lifecycle lock for a profile and issue. An auto launch checks for an active run before worktree mutation and again under the lock. A new auto launch refuses while a recorded run is alive. A new launch truncates the previous log and replaces state with a new generation; `watch` resets to the new log when that happens. `done` removes the state file on success and keeps the log.
+Open, auto startup, stop, resume, and `done` serialize on the lifecycle lock for a profile and issue. Stop and resume hold the lock through state changes and resume validation; exec releases the lock as the command starts. An auto launch checks for an active run before worktree mutation and again under the lock. A new auto launch refuses while a recorded run is alive. A new launch truncates the previous log and replaces state with a new generation; `watch` resets to the new log when that happens. `done` removes the state file on success and keeps the log.
 
 The supervisor records `running`, then `exited` with exit code 0, or `failed` with the exit code or error. `stop` sends `SIGTERM` to the process group. It does not send `SIGKILL`, and it does not remove the worktree.
 

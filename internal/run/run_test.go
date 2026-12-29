@@ -350,6 +350,47 @@ func TestStartSerializesConcurrentLaunch(t *testing.T) {
 	}
 }
 
+func TestWatchInitialAppendNoDuplicate(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "1.log")
+	if err := os.WriteFile(logPath, []byte("initial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	watchAfterInitialStat = func() {
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString("appended\n")
+			f.Close()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var b syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Watch(ctx, filepath.Join(t.TempDir(), "missing-state.json"), logPath, &b)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for strings.Count(b.String(), "appended") < 1 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(350 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not stop")
+	}
+	watchAfterInitialStat = nil
+	if got := strings.Count(b.String(), "appended"); got != 1 {
+		t.Fatalf("appended count = %d, output %q", got, b.String())
+	}
+	if got := strings.Count(b.String(), "initial"); got != 1 {
+		t.Fatalf("initial count = %d, output %q", got, b.String())
+	}
+}
+
 func TestWatchTailsAppendedData(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "1.log")
 	if err := os.WriteFile(logPath, []byte("first\n"), 0o600); err != nil {

@@ -162,6 +162,36 @@ func TestWorktreeStaleRemoveTargetOnly(t *testing.T) {
 	}
 }
 
+func TestNewBranchWithoutAutoSetupMerge(t *testing.T) {
+	repo, dir, root := setupRepo(t)
+	runGit(t, dir, "config", "branch.autoSetupMerge", "false")
+	if err := repo.Fetch("upstream"); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "repo-wt-noauto")
+	if err := repo.AddWorktree(target, "fix/noauto", "upstream/main", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UnsetUpstream("fix/noauto"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.EnsureLocked(target, "issue-worktree: remove with issue-worktree done 1"); err != nil {
+		t.Fatal(err)
+	}
+	out := strings.TrimSpace(runGit(t, target, "for-each-ref", "--format=%(upstream)", "refs/heads/fix/noauto"))
+	if out != "" {
+		t.Fatalf("upstream = %q", out)
+	}
+	worktrees, err := repo.Worktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, ok := FindWorktree(worktrees, target)
+	if !ok || !wt.Locked {
+		t.Fatalf("worktree = %#v ok=%v", wt, ok)
+	}
+}
+
 func TestLockForeignOwnerRefused(t *testing.T) {
 	repo, _, root := setupRepo(t)
 	target := filepath.Join(root, "repo-wt-lock")

@@ -455,12 +455,18 @@ func Watch(ctx context.Context, statePath, logPath string, out io.Writer) error 
 		logPath = st.Log
 	}
 	var offset int64
-	if info, err := os.Stat(logPath); err == nil {
-		if tail, err := tailFileLines(logPath, 40); err == nil {
-			_, _ = out.Write(tail)
+	if f, err := os.Open(logPath); err == nil {
+		if info, statErr := f.Stat(); statErr == nil {
+			if watchAfterInitialStat != nil {
+				watchAfterInitialStat()
+			}
+			if tail, tailErr := tailFileLinesFrom(f, info.Size(), 40); tailErr == nil {
+				_, _ = out.Write(tail)
+			}
+			offset = info.Size()
+			lastInfo = info
 		}
-		offset = info.Size()
-		lastInfo = info
+		f.Close()
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -519,6 +525,8 @@ func ExtractSession(logPath string, re *regexp.Regexp) (string, error) {
 	return string(match[1]), nil
 }
 
+var watchAfterInitialStat func()
+
 func tailFileLines(path string, n int) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -529,7 +537,10 @@ func tailFileLines(path string, n int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	size := info.Size()
+	return tailFileLinesFrom(f, info.Size(), n)
+}
+
+func tailFileLinesFrom(f *os.File, size int64, n int) ([]byte, error) {
 	if size == 0 || n <= 0 {
 		return nil, nil
 	}

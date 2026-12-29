@@ -8,11 +8,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/defilan/issue-worktree/internal/config"
 	"github.com/defilan/issue-worktree/internal/gitrepo"
+	"github.com/defilan/issue-worktree/internal/platform"
 	"github.com/defilan/issue-worktree/internal/run"
 )
 
@@ -24,6 +26,7 @@ type testEnv struct {
 	root      string
 	stateDir  string
 	remote    string
+	mu        sync.Mutex
 	execCalls []execCall
 	prompts   []string
 }
@@ -113,15 +116,25 @@ repos:
 	}
 	svc := New(cfg, env.out, env.errOut)
 	svc.Exec = func(dir string, argv []string, envUnset []string) error {
+		env.mu.Lock()
+		defer env.mu.Unlock()
 		env.execCalls = append(env.execCalls, execCall{dir: dir, argv: append([]string(nil), argv...), envUnset: append([]string(nil), envUnset...)})
 		return nil
 	}
 	svc.CopyPrompt = func(prompt string) error {
+		env.mu.Lock()
+		defer env.mu.Unlock()
 		env.prompts = append(env.prompts, prompt)
 		return nil
 	}
 	env.svc = svc
 	return env
+}
+
+func (e *testEnv) execCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.execCalls)
 }
 
 func (e *testEnv) target(issueID string) string {
@@ -366,6 +379,87 @@ func TestResumeRefusesUnregisteredWorktree(t *testing.T) {
 	}
 	if len(env.execCalls) != 0 {
 		t.Fatalf("exec called: %#v", env.execCalls)
+	}
+}
+
+func TestStopSerializesWithLifecycleLock(t *testing.T) {
+	env := setupTest(t, "none")
+	lock, err := platform.AcquireLock(run.LockPath(env.stateDir, "demo", "30"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- env.svc.Stop("demo", "30")
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Stop returned while lifecycle lock was held: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not continue after lock release")
+	}
+}
+
+func TestResumeSerializesWithLifecycleLock(t *testing.T) {
+	env := setupTest(t, "none")
+	opts := OpenOptions{Repo: "demo", Issue: "31", Branch: "fix/demo-31", Mode: "none", ModeSet: true}
+	if err := env.svc.Open(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	statePath := run.StatePath(env.stateDir, "demo", "31")
+	logPath := run.LogPath(env.stateDir, "demo", "31")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("{\"sessionID\":\"ses_abc\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &run.State{
+		Profile: "demo", Issue: "31", Agent: "fake", Repository: "defilan/demo", Branch: "fix/demo-31", Worktree: env.target("31"),
+		PID: 0, PGID: 0, Log: logPath, State: run.StateExited, StartedAt: time.Now().UTC(),
+	}
+	if err := run.WriteState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := platform.AcquireLock(run.LockPath(env.stateDir, "demo", "31"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- env.svc.Resume("demo", "31")
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Resume returned while lifecycle lock was held: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if count := env.execCount(); count != 0 {
+		t.Fatalf("Resume executed before lock release: %d calls", count)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Resume did not continue after lock release")
+	}
+	if env.execCount() != 1 {
+		t.Fatalf("Resume exec calls = %#v", env.execCalls)
 	}
 }
 

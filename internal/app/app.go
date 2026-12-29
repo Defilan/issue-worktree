@@ -409,6 +409,11 @@ func (s *Service) Stop(profile, issueID string) error {
 	if !ValidIssue(issueID) {
 		return fmt.Errorf("issue must be numeric, got %q", issueID)
 	}
+	lifecycleLock, err := platform.AcquireLock(run.LockPath(s.Config.StateDir, profile, issueID))
+	if err != nil {
+		return err
+	}
+	defer lifecycleLock.Release()
 	statePath := run.StatePath(s.Config.StateDir, profile, issueID)
 	result, err := run.Stop(statePath, s.StopTimeout)
 	if errors.Is(err, run.ErrNoState) {
@@ -441,6 +446,11 @@ func (s *Service) Resume(profile, issueID string) error {
 	if !ValidIssue(issueID) {
 		return fmt.Errorf("issue must be numeric, got %q", issueID)
 	}
+	lifecycleLock, err := platform.AcquireLock(run.LockPath(s.Config.StateDir, profile, issueID))
+	if err != nil {
+		return err
+	}
+	defer lifecycleLock.Release()
 	statePath := run.StatePath(s.Config.StateDir, profile, issueID)
 	st, err := run.ReadState(statePath)
 	if errors.Is(err, run.ErrNoState) {
