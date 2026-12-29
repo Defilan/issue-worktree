@@ -47,7 +47,7 @@ func ProcessesInDir(dir string) ([]int, error) {
 		}
 		target, err := os.Readlink(entry)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) || os.IsPermission(err) {
 				continue
 			}
 			return nil, fmt.Errorf("inspect pid %d cwd: %w", pid, err)

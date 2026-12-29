@@ -164,7 +164,7 @@ repos:
 - No prebuilt release archives in v1. Install with `go install` or build from source.
 - `done` has no force flag, saves no patch, and never deletes the branch. Ignored files do not block `done` and are removed with the worktree.
 - `resume` verifies that the recorded worktree is registered for the selected repository before executing.
-- Process inspection includes the invoking process, so run `done` from outside the target worktree. On Linux it inspects processes owned by the current user, fails closed on unreadable entries for those processes, and refuses when `/proc` is mounted with `hidepid`.
+- Process inspection includes the invoking process, so run `done` from outside the target worktree. On Linux it inspects readable same-user processes, skips permission-denied cwd entries, and refuses when `/proc` is mounted with `hidepid`.
 - Reusing a detached registered worktree is allowed; its reported branch is empty.
 - Process-group stop does not kill daemonized grandchildren that create their own session.
 - Process liveness uses recorded pid and pgid values. Pid reuse is possible in principle.
