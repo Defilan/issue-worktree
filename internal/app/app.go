@@ -125,6 +125,16 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 
 	target := gitrepo.CanonicalPath(filepath.Join(repo.WorktreeRoot, repo.WorktreePrefix+opts.Issue))
 	wtRepo := gitrepo.New(repo.Path)
+	statePath := run.StatePath(s.Config.StateDir, opts.Repo, opts.Issue)
+	logPath := run.LogPath(s.Config.StateDir, opts.Repo, opts.Issue)
+	lockPath := run.LockPath(s.Config.StateDir, opts.Repo, opts.Issue)
+	reason := lockReason(opts.Issue)
+	activeErr := func(err error) error {
+		if errors.Is(err, run.ErrAlreadyActive) {
+			return fmt.Errorf("a background run for #%s is already active: issue-worktree status %s --repo %s", opts.Issue, opts.Issue, opts.Repo)
+		}
+		return err
+	}
 	repository := repo.Repository
 	repositoryLookedUp := repository != ""
 	getRepository := func() (string, error) {
@@ -142,6 +152,25 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 		}
 		repository = slug
 		return repository, nil
+	}
+
+	var lifecycleLock *platform.FileLock
+	if !opts.DryRun {
+		if mode == "auto" {
+			if err := run.CheckInactive(statePath); err != nil {
+				return activeErr(err)
+			}
+		}
+		lifecycleLock, err = platform.AcquireLock(lockPath)
+		if err != nil {
+			return err
+		}
+		defer lifecycleLock.Release()
+		if mode == "auto" {
+			if err := run.CheckInactive(statePath); err != nil {
+				return activeErr(err)
+			}
+		}
 	}
 
 	worktrees, err := wtRepo.Worktrees()
@@ -203,17 +232,17 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 	var prompt string
 	var argv []string
 	if mode != "none" {
-		prompt, err = addPrompt(vars, agent.Prompt)
-		if err != nil {
-			return err
+		if mode != "auto" || launch.UsesPlaceholder(template, "prompt") {
+			prompt, err = addPrompt(vars, agent.Prompt)
+			if err != nil {
+				return err
+			}
 		}
 		argv, err = launch.Expand(template, vars)
 		if err != nil {
 			return fmt.Errorf("%s command: %w", mode, err)
 		}
 	}
-	statePath := run.StatePath(s.Config.StateDir, opts.Repo, opts.Issue)
-	logPath := run.LogPath(s.Config.StateDir, opts.Repo, opts.Issue)
 
 	if opts.DryRun {
 		action := "would create"
@@ -242,19 +271,22 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 		fmt.Fprintf(s.Out, "reusing %s (%s)\n", target, branch)
 	} else {
 		if stale {
-			fmt.Fprintf(s.Out, "%s was deleted but is still registered; dropping the stale entry (the branch is kept)\n", target)
-			_ = wtRepo.Unlock(target)
-			if err := wtRepo.Prune(); err != nil {
+			if wtInfo.Locked {
+				if wtInfo.LockReason != reason {
+					return fmt.Errorf("worktree %s is locked by another owner: %q", target, wtInfo.LockReason)
+				}
+				if err := wtRepo.Unlock(target); err != nil {
+					return err
+				}
+			}
+			if err := wtRepo.RemoveWorktree(target); err != nil {
 				return err
 			}
+			fmt.Fprintf(s.Out, "%s was deleted but is still registered; dropped the stale entry (the branch is kept)\n", target)
 		}
 		fmt.Fprintf(s.Out, "fetching %s...\n", repo.Remote)
 		if err := wtRepo.Fetch(repo.Remote); err != nil {
 			return err
-		}
-		baseRef := repo.Remote + "/" + repo.Base
-		if !wtRepo.RefExists(baseRef) {
-			return fmt.Errorf("base ref %s not found in %s; check remote and base in config", baseRef, repo.Path)
 		}
 		exists, err := wtRepo.BranchExists(branch)
 		if err != nil {
@@ -266,17 +298,23 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 				return err
 			}
 		} else {
+			baseRef := repo.Remote + "/" + repo.Base
+			if !wtRepo.RefExists(baseRef) {
+				return fmt.Errorf("base ref %s not found in %s; check remote and base in config", baseRef, repo.Path)
+			}
 			fmt.Fprintf(s.Out, "creating branch %s from %s\n", branch, baseRef)
 			if err := wtRepo.AddWorktree(target, branch, baseRef, true); err != nil {
 				return err
 			}
-			wtRepo.UnsetUpstream(branch)
+			if err := wtRepo.UnsetUpstream(branch); err != nil {
+				return err
+			}
 		}
 		if err := wtRepo.ApplySharedTools(target, repo.SharedBin, repo.Exclude); err != nil {
 			return err
 		}
 	}
-	if err := wtRepo.EnsureLocked(target, lockReason(opts.Issue)); err != nil {
+	if err := wtRepo.EnsureLocked(target, reason); err != nil {
 		return err
 	}
 	fmt.Fprintln(s.Out)
@@ -299,17 +337,12 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 		}
 		return s.exec(target, argv, agent.EnvUnset)
 	case "auto":
-		if st, err := run.ReadState(statePath); err == nil {
-			if run.IsAlive(st) {
-				return fmt.Errorf("a background run for #%s is already active: issue-worktree status %s --repo %s", opts.Issue, opts.Issue, opts.Repo)
-			}
-		} else if !errors.Is(err, run.ErrNoState) {
-			return err
-		}
 		st, err := run.Start(run.StartOptions{
 			SelfPath:   s.SelfPath,
 			StatePath:  statePath,
 			LogPath:    logPath,
+			LockPath:   lockPath,
+			Lock:       lifecycleLock,
 			Profile:    opts.Repo,
 			Issue:      opts.Issue,
 			Agent:      agentName,
@@ -320,7 +353,7 @@ func (s *Service) Open(ctx context.Context, opts OpenOptions) error {
 			EnvUnset:   agent.EnvUnset,
 		})
 		if err != nil {
-			return err
+			return activeErr(err)
 		}
 		fmt.Fprintf(s.Out, "\nbackground run started for #%s (pid %d, profile %s).\n", opts.Issue, st.PID, opts.Repo)
 		fmt.Fprintf(s.Out, "  follow:   issue-worktree watch %s --repo %s\n", opts.Issue, opts.Repo)
@@ -366,7 +399,7 @@ func (s *Service) Watch(ctx context.Context, profile, issueID string) error {
 		return err
 	}
 	fmt.Fprintf(s.Out, "following #%s (%s); ctrl-c to stop watching, the run keeps going\n", issueID, st.State)
-	return run.Watch(ctx, st.Log, s.Out)
+	return run.Watch(ctx, statePath, st.Log, s.Out)
 }
 
 func (s *Service) Stop(profile, issueID string) error {
@@ -401,7 +434,8 @@ func (s *Service) Stop(profile, issueID string) error {
 }
 
 func (s *Service) Resume(profile, issueID string) error {
-	if _, err := s.repoConfig(profile); err != nil {
+	repo, err := s.repoConfig(profile)
+	if err != nil {
 		return err
 	}
 	if !ValidIssue(issueID) {
@@ -425,12 +459,25 @@ func (s *Service) Resume(profile, issueID string) error {
 	if len(agent.Resume) == 0 {
 		return fmt.Errorf("agent %q has no resume command", st.Agent)
 	}
+	if err := ensureDir(repo.Path, "repo path"); err != nil {
+		return err
+	}
+	wtRepo := gitrepo.New(repo.Path)
+	worktrees, err := wtRepo.Worktrees()
+	if err != nil {
+		return err
+	}
+	if _, ok := gitrepo.FindWorktree(worktrees, st.Worktree); !ok {
+		return fmt.Errorf("worktree %s is not registered for %s", st.Worktree, repo.Path)
+	}
 	if err := ensureDir(st.Worktree, "worktree"); err != nil {
 		return err
 	}
 	vars := baseVars(profile, issueID, st.Repository, st.Branch, st.Worktree)
-	if _, err := addPrompt(vars, agent.Prompt); err != nil {
-		return err
+	if launch.UsesPlaceholder(agent.Resume, "prompt") {
+		if _, err := addPrompt(vars, agent.Prompt); err != nil {
+			return err
+		}
 	}
 	argv, err := launch.Expand(agent.Resume, vars)
 	if err != nil {
@@ -462,6 +509,11 @@ func (s *Service) Done(profile, issueID string) error {
 	if err := ensureDir(repo.Path, "repo path"); err != nil {
 		return err
 	}
+	lifecycleLock, err := platform.AcquireLock(run.LockPath(s.Config.StateDir, profile, issueID))
+	if err != nil {
+		return err
+	}
+	defer lifecycleLock.Release()
 	target := gitrepo.CanonicalPath(filepath.Join(repo.WorktreeRoot, repo.WorktreePrefix+issueID))
 	statePath := run.StatePath(s.Config.StateDir, profile, issueID)
 	if st, err := run.ReadState(statePath); err == nil {
@@ -479,6 +531,10 @@ func (s *Service) Done(profile, issueID string) error {
 	wtInfo, ok := gitrepo.FindWorktree(worktrees, target)
 	if !ok {
 		return fmt.Errorf("%s is not a worktree of %s", target, repo.Path)
+	}
+	reason := lockReason(issueID)
+	if wtInfo.Locked && wtInfo.LockReason != reason {
+		return fmt.Errorf("worktree %s is locked by another owner: %q", target, wtInfo.LockReason)
 	}
 	if _, err := os.Stat(target); err != nil {
 		if os.IsNotExist(err) {
@@ -504,9 +560,15 @@ func (s *Service) Done(profile, issueID string) error {
 	if branch == "" {
 		branch, _ = wtRepo.CurrentBranch(target)
 	}
-	_ = wtRepo.Unlock(target)
+	if wtInfo.Locked {
+		if err := wtRepo.Unlock(target); err != nil {
+			return err
+		}
+	}
 	if err := wtRepo.RemoveWorktree(target); err != nil {
-		_ = wtRepo.EnsureLocked(target, lockReason(issueID))
+		if wtInfo.Locked {
+			_ = wtRepo.EnsureLocked(target, reason)
+		}
 		return err
 	}
 	if err := os.Remove(statePath); err != nil && !os.IsNotExist(err) {

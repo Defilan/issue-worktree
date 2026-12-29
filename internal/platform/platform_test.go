@@ -75,6 +75,31 @@ func TestProcessesInDir(t *testing.T) {
 	}
 }
 
+func TestProcessesInDirIncludesCaller(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = os.Chdir(old)
+	}()
+	pids, err := ProcessesInDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := os.Getpid()
+	for _, pid := range pids {
+		if pid == self {
+			return
+		}
+	}
+	t.Fatalf("caller pid %d not found in %v", self, pids)
+}
+
 func TestCopyPrompt(t *testing.T) {
 	bin := t.TempDir()
 	out := filepath.Join(t.TempDir(), "clip")

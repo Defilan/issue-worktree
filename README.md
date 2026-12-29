@@ -61,7 +61,7 @@ issue-worktree done 42 --repo example
 | `watch <issue>` | Print the last 40 log lines, then follow appended bytes until interrupted. |
 | `stop <issue>` | Send `SIGTERM` to the background process group, wait up to two seconds, and report whether it stopped. The worktree is left in place. |
 | `resume <issue>` | Refuse while the run is alive. Execute the configured resume command in the worktree. |
-| `done <issue>` | Refuse a missing, unregistered, dirty, active, or in-use worktree. Unlock and remove it without force. The branch is kept. |
+| `done <issue>` | Refuse a missing, unregistered, dirty, active, foreign-locked, or in-use worktree. Unlock only this tool's lock and remove without force. The branch is kept. |
 | `version` | Print the version. |
 
 `--config` is a persistent flag available on every command that reads configuration.
@@ -112,21 +112,22 @@ Agent fields:
 | `env_unset` | Environment variable names removed from launched commands. |
 | `session_pattern` | Regular expression with a capturing group. The first group is used as `{session}` on resume. |
 
-Templates are argv lists, not shell strings. `{issue}`, `{profile}`, `{branch}`, `{worktree}`, `{repository}`, `{prompt}`, and `{session}` are substituted as literal argument text. `${VAR}` is left for a shell if the template explicitly invokes one. An unknown or unavailable placeholder is an error. `{session}` is available only in the `resume` command template, and only when the run log matches `session_pattern`.
+Templates are argv lists, not shell strings. `{issue}`, `{profile}`, `{branch}`, `{worktree}`, `{repository}`, `{prompt}`, and `{session}` are substituted as literal argument text. `${VAR}` is left for a shell if the template explicitly invokes one. An unknown or unavailable placeholder is an error. `{session}` is available only in the `resume` command template, and only when the run log matches `session_pattern`. `prompt` is expanded only when the auto or resume template references `{prompt}`, or when a TUI prompt is displayed or copied.
 
 ## Worktree behavior
 
 - Branch name derivation uses `gh issue view <issue> --repo <repository> --json title,labels,state`, read-only. Closed issues produce a warning and continue.
 - A new branch is created from `<remote>/<base>` without upstream tracking. An existing local branch is checked out as-is.
-- A registered worktree whose directory was deleted is unlocked, pruned, and recreated. An existing directory that is not a registered worktree is refused and left untouched.
-- Created and reused worktrees are locked with a reason naming `issue-worktree done`.
+- A registered worktree whose directory was deleted is unlocked only when the lock reason belongs to this tool, its registration is removed, and it is recreated. Stale cleanup removes only that registration.
+- An existing directory that is not a registered worktree is refused and left untouched.
+- Created and reused worktrees are locked with a reason naming `issue-worktree done`. A lock with a different reason is refused by reuse, stale repair, and `done`.
 - Shared bin linking and exclude entries apply only when a worktree is created. Existing paths are never replaced.
 
 ## Background runs
 
-`--auto` starts the configured auto argv under a hidden supervisor in a new session and process group. State is written atomically to `<state_dir>/runs/<profile>/<issue>.json`; output goes to `<state_dir>/logs/<profile>/<issue>.log`. These directories use mode `0700` and files use mode `0600`.
+`--auto` starts the configured auto argv under a hidden supervisor in a new session and process group. State is written atomically to `<state_dir>/runs/<profile>/<issue>.json`; output goes to `<state_dir>/logs/<profile>/<issue>.log`. Lifecycle locks use `<state_dir>/locks/<profile>/<issue>.lock`. These directories use mode `0700` and files use mode `0600`.
 
-A new auto launch refuses while a recorded run is alive. A new launch truncates the previous log and replaces state. `done` removes the state file on success and keeps the log.
+Open, auto startup, and `done` serialize on the lifecycle lock for a profile and issue. An auto launch checks for an active run before worktree mutation and again under the lock. A new auto launch refuses while a recorded run is alive. A new launch truncates the previous log and replaces state with a new generation; `watch` resets to the new log when that happens. `done` removes the state file on success and keeps the log.
 
 The supervisor records `running`, then `exited` with exit code 0, or `failed` with the exit code or error. `stop` sends `SIGTERM` to the process group. It does not send `SIGKILL`, and it does not remove the worktree.
 
@@ -161,7 +162,10 @@ repos:
 
 - macOS and Linux only. Windows is not supported.
 - No prebuilt release archives in v1. Install with `go install` or build from source.
-- `done` has no force flag, saves no patch, and never deletes the branch.
+- `done` has no force flag, saves no patch, and never deletes the branch. Ignored files do not block `done` and are removed with the worktree.
+- `resume` verifies that the recorded worktree is registered for the selected repository before executing.
+- Process inspection includes the invoking process, so run `done` from outside the target worktree. On Linux it inspects processes owned by the current user, fails closed on unreadable entries for those processes, and refuses when `/proc` is mounted with `hidepid`.
+- Reusing a detached registered worktree is allowed; its reported branch is empty.
 - Process-group stop does not kill daemonized grandchildren that create their own session.
 - Process liveness uses recorded pid and pgid values. Pid reuse is possible in principle.
 - No live GitHub or opencode integration tests run in CI. Tests use local git repositories and stub commands.

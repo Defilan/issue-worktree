@@ -27,7 +27,10 @@ const (
 	StateStopped  = "stopped"
 )
 
-var ErrNoState = errors.New("no background run recorded")
+var (
+	ErrNoState       = errors.New("no background run recorded")
+	ErrAlreadyActive = errors.New("background run already active")
+)
 
 type State struct {
 	Profile    string     `json:"profile"`
@@ -40,6 +43,7 @@ type State struct {
 	PGID       int        `json:"pgid"`
 	Log        string     `json:"log"`
 	State      string     `json:"state"`
+	Generation int64      `json:"generation,omitempty"`
 	ExitCode   *int       `json:"exit_code,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
@@ -57,6 +61,7 @@ type SupervisorSpec struct {
 	Worktree   string    `json:"worktree"`
 	Command    []string  `json:"command"`
 	EnvUnset   []string  `json:"env_unset,omitempty"`
+	Generation int64     `json:"generation"`
 	StartedAt  time.Time `json:"started_at"`
 }
 
@@ -64,6 +69,8 @@ type StartOptions struct {
 	SelfPath   string
 	StatePath  string
 	LogPath    string
+	LockPath   string
+	Lock       *platform.FileLock
 	Profile    string
 	Issue      string
 	Agent      string
@@ -88,6 +95,24 @@ func StatePath(stateDir, profile, issue string) string {
 
 func LogPath(stateDir, profile, issue string) string {
 	return filepath.Join(stateDir, "logs", profile, issue+".log")
+}
+
+func LockPath(stateDir, profile, issue string) string {
+	return filepath.Join(stateDir, "locks", profile, issue+".lock")
+}
+
+func CheckInactive(statePath string) error {
+	st, err := ReadState(statePath)
+	if errors.Is(err, ErrNoState) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if IsAlive(st) {
+		return fmt.Errorf("%w for #%s", ErrAlreadyActive, st.Issue)
+	}
+	return nil
 }
 
 func IsAlive(st *State) bool {
@@ -151,6 +176,27 @@ func Start(opts StartOptions) (*State, error) {
 	if opts.SelfPath == "" {
 		return nil, errors.New("supervisor executable path is empty")
 	}
+	lock := opts.Lock
+	if lock == nil {
+		if opts.LockPath == "" {
+			return nil, errors.New("lifecycle lock path is empty")
+		}
+		var err error
+		lock, err = platform.AcquireLock(opts.LockPath)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Release()
+	}
+	if err := CheckInactive(opts.StatePath); err != nil {
+		return nil, err
+	}
+	generation := int64(1)
+	if st, err := ReadState(opts.StatePath); err == nil {
+		generation = st.Generation + 1
+	} else if !errors.Is(err, ErrNoState) {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(opts.StatePath), 0o700); err != nil {
 		return nil, err
 	}
@@ -175,6 +221,7 @@ func Start(opts StartOptions) (*State, error) {
 		Worktree:   opts.Worktree,
 		Command:    opts.Command,
 		EnvUnset:   opts.EnvUnset,
+		Generation: generation,
 		StartedAt:  time.Now().UTC(),
 	}
 	specFile, err := os.CreateTemp(filepath.Dir(opts.StatePath), ".spec-*")
@@ -214,7 +261,7 @@ func Start(opts StartOptions) (*State, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		st, err := ReadState(opts.StatePath)
-		if err == nil && st.PID == pid {
+		if err == nil && st.PID == pid && st.Generation == generation {
 			if st.State == StateFailed {
 				return st, fmt.Errorf("auto command failed to start: %s", st.Error)
 			}
@@ -255,6 +302,7 @@ func Supervise(specPath string) error {
 		PGID:       pgid,
 		Log:        spec.LogPath,
 		State:      StateRunning,
+		Generation: spec.Generation,
 		StartedAt:  spec.StartedAt,
 	}
 	if st.StartedAt.IsZero() {
@@ -390,20 +438,29 @@ func Status(statePath string, out io.Writer) error {
 	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "--- log")
-	if data, err := os.ReadFile(st.Log); err == nil {
-		_, _ = out.Write(lastNLines(data, 20))
-		if len(data) > 0 && data[len(data)-1] != '\n' {
+	if tail, err := tailFileLines(st.Log, 20); err == nil {
+		_, _ = out.Write(tail)
+		if len(tail) > 0 && tail[len(tail)-1] != '\n' {
 			fmt.Fprintln(out)
 		}
 	}
 	return nil
 }
 
-func Watch(ctx context.Context, logPath string, out io.Writer) error {
+func Watch(ctx context.Context, statePath, logPath string, out io.Writer) error {
+	var generation int64
+	var lastInfo os.FileInfo
+	if st, err := ReadState(statePath); err == nil {
+		generation = st.Generation
+		logPath = st.Log
+	}
 	var offset int64
-	if data, err := os.ReadFile(logPath); err == nil {
-		_, _ = out.Write(lastNLines(data, 40))
-		offset = int64(len(data))
+	if info, err := os.Stat(logPath); err == nil {
+		if tail, err := tailFileLines(logPath, 40); err == nil {
+			_, _ = out.Write(tail)
+		}
+		offset = info.Size()
+		lastInfo = info
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -412,14 +469,23 @@ func Watch(ctx context.Context, logPath string, out io.Writer) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			if st, err := ReadState(statePath); err == nil {
+				if st.Generation != generation || st.Log != logPath {
+					generation = st.Generation
+					logPath = st.Log
+					offset = 0
+					lastInfo = nil
+				}
+			}
 			info, err := os.Stat(logPath)
 			if err != nil {
 				continue
 			}
-			if info.Size() < offset {
+			if (lastInfo != nil && !os.SameFile(lastInfo, info)) || info.Size() < offset {
 				offset = 0
 			}
 			if info.Size() == offset {
+				lastInfo = info
 				continue
 			}
 			f, err := os.Open(logPath)
@@ -433,6 +499,7 @@ func Watch(ctx context.Context, logPath string, out io.Writer) error {
 			n, _ := io.Copy(out, f)
 			f.Close()
 			offset += n
+			lastInfo = info
 		}
 	}
 }
@@ -450,6 +517,43 @@ func ExtractSession(logPath string, re *regexp.Regexp) (string, error) {
 		return "", fmt.Errorf("session pattern not found in %s", logPath)
 	}
 	return string(match[1]), nil
+}
+
+func tailFileLines(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	if size == 0 || n <= 0 {
+		return nil, nil
+	}
+	const chunkSize int64 = 32 * 1024
+	var buf []byte
+	pos := size
+	for pos > 0 {
+		readSize := chunkSize
+		if pos < readSize {
+			readSize = pos
+		}
+		pos -= readSize
+		chunk := make([]byte, readSize)
+		nr, err := f.ReadAt(chunk, pos)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		chunk = chunk[:nr]
+		buf = append(chunk, buf...)
+		if bytes.Count(buf, []byte("\n")) > n || pos == 0 {
+			break
+		}
+	}
+	return lastNLines(buf, n), nil
 }
 
 func lastNLines(data []byte, n int) []byte {

@@ -84,6 +84,14 @@ func setupE2E(t *testing.T) (bin, configPath, repoDir, root string) {
 		t.Fatal(err)
 	}
 	runGitCLI(t, repoDir, "add", "README.md")
+	if err := os.MkdirAll(filepath.Join(repoDir, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentScript := filepath.Join(repoDir, "tools", "agent.sh")
+	if err := os.WriteFile(agentScript, []byte("#!/bin/sh\npwd\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCLI(t, repoDir, "add", "tools/agent.sh")
 	runGitCLI(t, repoDir, "commit", "-m", "initial")
 	remote := filepath.Join(base, "remote.git")
 	if err := os.MkdirAll(remote, 0o755); err != nil {
@@ -106,6 +114,8 @@ agents:
   tui:
     tui: ["/bin/sh", "-c", "pwd; echo \"${OPENCODE_CONFIG-unset}\""]
     env_unset: ["OPENCODE_CONFIG"]
+  relative:
+    tui: ["./tools/agent.sh"]
 repos:
   demo:
     path: ` + quoteYAML(repoDir) + `
@@ -146,6 +156,14 @@ func TestE2EAutoAndTUI(t *testing.T) {
 	}
 	if !strings.Contains(out, targetTUI) || !strings.Contains(out, "unset") {
 		t.Fatalf("tui output = %q", out)
+	}
+	targetRelative := filepath.Join(root, "demo-wt-3")
+	out, err = runBinary(t, bin, nil, "open", "3", "--repo", "demo", "--branch", "fix/rel-3", "--tui", "--agent", "relative", "--config", configPath)
+	if err != nil {
+		t.Fatalf("relative tui open: %v: %s", err, out)
+	}
+	if !strings.Contains(out, targetRelative) {
+		t.Fatalf("relative tui output = %q", out)
 	}
 
 	out, err = runBinary(t, bin, nil, "open", "1", "--repo", "demo", "--branch", "fix/auto-1", "--auto", "--agent", "shell", "--config", configPath)
@@ -207,4 +225,48 @@ func TestE2EAutoAndTUI(t *testing.T) {
 		t.Fatalf("tui worktree missing: %v", err)
 	}
 	runGitCLI(t, repoDir, "show-ref", "--verify", "refs/heads/fix/auto-1")
+}
+
+func TestE2EConcurrentAuto(t *testing.T) {
+	bin, configPath, _, _ := setupE2E(t)
+	args := []string{"open", "4", "--repo", "demo", "--branch", "fix/auto-4", "--auto", "--agent", "shell", "--config", configPath}
+	type result struct {
+		out string
+		err error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			cmd := exec.Command(bin, args...)
+			out, err := cmd.CombinedOutput()
+			results <- result{out: string(out), err: err}
+		}()
+	}
+	close(start)
+	success := 0
+	active := 0
+	for i := 0; i < 2; i++ {
+		r := <-results
+		switch {
+		case r.err == nil:
+			success++
+		case strings.Contains(r.out, "already active"):
+			active++
+		default:
+			t.Fatalf("unexpected concurrent result: %v: %s", r.err, r.out)
+		}
+	}
+	if success != 1 || active != 1 {
+		t.Fatalf("success=%d active=%d", success, active)
+	}
+	out, err := runBinary(t, bin, nil, "stop", "4", "--repo", "demo", "--config", configPath)
+	if err != nil || !strings.Contains(out, "stopped the run") {
+		t.Fatalf("stop: %v: %s", err, out)
+	}
+	out, err = runBinary(t, bin, nil, "done", "4", "--repo", "demo", "--config", configPath)
+	if err != nil {
+		t.Fatalf("done: %v: %s", err, out)
+	}
 }

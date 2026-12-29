@@ -66,7 +66,9 @@ func TestWorktreeFreshLockAndReuse(t *testing.T) {
 	if err := repo.AddWorktree(target, "fix/demo-1", "upstream/main", true); err != nil {
 		t.Fatal(err)
 	}
-	repo.UnsetUpstream("fix/demo-1")
+	if err := repo.UnsetUpstream("fix/demo-1"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.EnsureLocked(target, "reason"); err != nil {
 		t.Fatal(err)
 	}
@@ -113,12 +115,19 @@ func TestWorktreeExistingBranch(t *testing.T) {
 	}
 }
 
-func TestWorktreeStalePrune(t *testing.T) {
+func TestWorktreeStaleRemoveTargetOnly(t *testing.T) {
 	repo, _, root := setupRepo(t)
-	target := filepath.Join(root, "repo-wt-3")
+	other := filepath.Join(root, "repo-wt-other")
 	if err := repo.Fetch("upstream"); err != nil {
 		t.Fatal(err)
 	}
+	if err := repo.AddWorktree(other, "fix/other", "upstream/main", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(other); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "repo-wt-3")
 	if err := repo.AddWorktree(target, "fix/stale-3", "upstream/main", true); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +147,7 @@ func TestWorktreeStalePrune(t *testing.T) {
 	if err := repo.Unlock(target); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Prune(); err != nil {
+	if err := repo.RemoveWorktree(target); err != nil {
 		t.Fatal(err)
 	}
 	worktrees, err = repo.Worktrees()
@@ -146,7 +155,28 @@ func TestWorktreeStalePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := FindWorktree(worktrees, target); ok {
-		t.Fatal("stale worktree still listed after prune")
+		t.Fatal("stale target is still listed after remove")
+	}
+	if _, ok := FindWorktree(worktrees, other); !ok {
+		t.Fatal("unrelated stale registration was removed")
+	}
+}
+
+func TestLockForeignOwnerRefused(t *testing.T) {
+	repo, _, root := setupRepo(t)
+	target := filepath.Join(root, "repo-wt-lock")
+	if err := repo.Fetch("upstream"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddWorktree(target, "fix/lock", "upstream/main", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.run("worktree", "lock", "--reason", "keep", target); err != nil {
+		t.Fatal(err)
+	}
+	err := repo.EnsureLocked(target, "issue-worktree: remove with issue-worktree done 1")
+	if err == nil || !strings.Contains(err.Error(), "another owner") {
+		t.Fatalf("error = %v", err)
 	}
 }
 

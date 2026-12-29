@@ -49,6 +49,20 @@ func ExpandText(text string, vars map[string]string) (string, error) {
 	return b.String(), nil
 }
 
+func UsesPlaceholder(argv []string, name string) bool {
+	for _, arg := range argv {
+		for _, loc := range placeholderRE.FindAllStringSubmatchIndex(arg, -1) {
+			if loc[0] > 0 && arg[loc[0]-1] == '$' {
+				continue
+			}
+			if arg[loc[2]:loc[3]] == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func FilterEnv(env []string, unset []string) []string {
 	if len(unset) == 0 {
 		return env
@@ -75,11 +89,11 @@ func ExecReplace(dir string, argv []string, envUnset []string) error {
 	if len(argv) == 0 || argv[0] == "" {
 		return fmt.Errorf("empty command")
 	}
-	bin, err := exec.LookPath(argv[0])
-	if err != nil {
+	if err := os.Chdir(dir); err != nil {
 		return err
 	}
-	if err := os.Chdir(dir); err != nil {
+	bin, err := exec.LookPath(argv[0])
+	if err != nil {
 		return err
 	}
 	return syscall.Exec(bin, argv, FilterEnv(os.Environ(), envUnset))

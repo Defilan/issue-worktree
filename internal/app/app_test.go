@@ -174,6 +174,7 @@ func TestOpenDefaultModeNone(t *testing.T) {
 
 func TestOpenDryRunCreatesNothing(t *testing.T) {
 	env := setupTest(t, "none")
+	_ = exec.Command("git", "-C", env.repoDir, "update-ref", "-d", "refs/remotes/upstream/main").Run()
 	err := env.svc.Open(context.Background(), OpenOptions{Repo: "demo", Issue: "3", Branch: "fix/demo-3", Mode: "tui", ModeSet: true, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
@@ -189,6 +190,9 @@ func TestOpenDryRunCreatesNothing(t *testing.T) {
 	}
 	if len(env.execCalls) != 0 || len(env.prompts) != 0 {
 		t.Fatalf("side effects: exec=%#v prompts=%#v", env.execCalls, env.prompts)
+	}
+	if err := exec.Command("git", "-C", env.repoDir, "show-ref", "--verify", "--quiet", "refs/remotes/upstream/main").Run(); err == nil {
+		t.Fatal("dry run fetched upstream/main")
 	}
 	out := env.out.String()
 	if !strings.Contains(out, "would create") || !strings.Contains(out, "command:") {
@@ -293,10 +297,11 @@ func TestOpenAutoAlreadyActive(t *testing.T) {
 
 func TestResumeRequiresSession(t *testing.T) {
 	env := setupTest(t, "none")
-	worktree := filepath.Join(t.TempDir(), "wt")
-	if err := os.MkdirAll(worktree, 0o755); err != nil {
+	opts := OpenOptions{Repo: "demo", Issue: "8", Branch: "fix/demo-8", Mode: "none", ModeSet: true}
+	if err := env.svc.Open(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
+	worktree := env.target("8")
 	statePath := run.StatePath(env.stateDir, "demo", "8")
 	logPath := run.LogPath(env.stateDir, "demo", "8")
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
@@ -331,6 +336,36 @@ func TestResumeRequiresSession(t *testing.T) {
 	call := env.execCalls[0]
 	if call.dir != worktree || len(call.argv) != 3 || call.argv[0] != "fake-resume" || call.argv[1] != "ses_abc" || call.argv[2] != worktree {
 		t.Fatalf("call = %#v", call)
+	}
+}
+
+func TestResumeRefusesUnregisteredWorktree(t *testing.T) {
+	env := setupTest(t, "none")
+	worktree := filepath.Join(t.TempDir(), "wt")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statePath := run.StatePath(env.stateDir, "demo", "13")
+	logPath := run.LogPath(env.stateDir, "demo", "13")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("{\"sessionID\":\"ses_abc\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &run.State{
+		Profile: "demo", Issue: "13", Agent: "fake", Repository: "defilan/demo", Branch: "fix/demo-13", Worktree: worktree,
+		PID: 0, PGID: 0, Log: logPath, State: run.StateExited, StartedAt: time.Now().UTC(),
+	}
+	if err := run.WriteState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	err := env.svc.Resume("demo", "13")
+	if err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(env.execCalls) != 0 {
+		t.Fatalf("exec called: %#v", env.execCalls)
 	}
 }
 
@@ -418,6 +453,132 @@ func TestDoneRefusesProcessInWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("worktree still exists: %v", err)
+	}
+}
+
+func TestOpenAutoActiveDoesNotMutate(t *testing.T) {
+	env := setupTest(t, "none")
+	statePath := run.StatePath(env.stateDir, "demo", "20")
+	st := &run.State{
+		Profile: "demo", Issue: "20", Agent: "fake", Branch: "fix/demo-20", Worktree: env.target("20"),
+		PID: os.Getpid(), PGID: os.Getpid(), Log: run.LogPath(env.stateDir, "demo", "20"), State: run.StateRunning, StartedAt: time.Now().UTC(),
+	}
+	if err := run.WriteState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	err := env.svc.Open(context.Background(), OpenOptions{Repo: "demo", Issue: "20", Branch: "fix/demo-20", Mode: "auto", ModeSet: true})
+	if err == nil || !strings.Contains(err.Error(), "already active") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := os.Stat(env.target("20")); !os.IsNotExist(err) {
+		t.Fatalf("worktree created despite active run: %v", err)
+	}
+	if _, err := os.Stat(run.LockPath(env.stateDir, "demo", "20")); !os.IsNotExist(err) {
+		t.Fatalf("lifecycle lock created despite active run: %v", err)
+	}
+}
+
+func TestOpenExistingBranchWithoutBaseRef(t *testing.T) {
+	env := setupTest(t, "none")
+	runGitApp(t, env.repoDir, "branch", "fix/existing")
+	empty := filepath.Join(t.TempDir(), "empty.git")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitApp(t, empty, "init", "--bare")
+	runGitApp(t, env.repoDir, "remote", "set-url", "upstream", empty)
+	runGitApp(t, env.repoDir, "push", "-q", "upstream", "HEAD:refs/heads/other")
+	_ = exec.Command("git", "-C", env.repoDir, "update-ref", "-d", "refs/remotes/upstream/main").Run()
+	err := env.svc.Open(context.Background(), OpenOptions{Repo: "demo", Issue: "21", Branch: "fix/existing", Mode: "none", ModeSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtRepo := gitrepo.New(env.repoDir)
+	branch, err := wtRepo.CurrentBranch(env.target("21"))
+	if err != nil || branch != "fix/existing" {
+		t.Fatalf("branch = %q, %v", branch, err)
+	}
+}
+
+func TestOpenAutoUnusedPromptDoesNotRequireRepository(t *testing.T) {
+	env := setupTest(t, "none")
+	repo := env.svc.Config.Repos["demo"]
+	repo.Repository = ""
+	env.svc.Config.Repos["demo"] = repo
+	agent := env.svc.Config.Agents["fake"]
+	agent.Auto = []string{"fake-auto", "{issue}"}
+	env.svc.Config.Agents["fake"] = agent
+	err := env.svc.Open(context.Background(), OpenOptions{
+		Repo: "demo", Issue: "22", Branch: "fix/demo-22", Mode: "auto", ModeSet: true, DryRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(env.out.String(), "command: \"fake-auto\" \"22\"") {
+		t.Fatalf("out = %q", env.out.String())
+	}
+}
+
+func TestDoneAndOpenRefuseForeignLock(t *testing.T) {
+	env := setupTest(t, "none")
+	opts := OpenOptions{Repo: "demo", Issue: "23", Branch: "fix/demo-23", Mode: "none", ModeSet: true}
+	if err := env.svc.Open(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	target := env.target("23")
+	wtRepo := gitrepo.New(env.repoDir)
+	if err := wtRepo.Unlock(target); err != nil {
+		t.Fatal(err)
+	}
+	runGitApp(t, env.repoDir, "worktree", "lock", "--reason", "keep", target)
+	if err := env.svc.Open(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "another owner") {
+		t.Fatalf("reuse error = %v", err)
+	}
+	if err := env.svc.Done("demo", "23"); err == nil || !strings.Contains(err.Error(), "another owner") {
+		t.Fatalf("done error = %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("foreign-locked worktree was modified: %v", err)
+	}
+	if err := wtRepo.Unlock(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := wtRepo.EnsureLocked(target, lockReason("23")); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.Done("demo", "23"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenStaleForeignLockRefused(t *testing.T) {
+	env := setupTest(t, "none")
+	opts := OpenOptions{Repo: "demo", Issue: "24", Branch: "fix/demo-24", Mode: "none", ModeSet: true}
+	if err := env.svc.Open(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	target := env.target("24")
+	wtRepo := gitrepo.New(env.repoDir)
+	if err := wtRepo.Unlock(target); err != nil {
+		t.Fatal(err)
+	}
+	runGitApp(t, env.repoDir, "worktree", "lock", "--reason", "keep", target)
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.Open(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "another owner") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("stale worktree was recreated: %v", err)
+	}
+	worktrees, err := wtRepo.Worktrees()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, ok := gitrepo.FindWorktree(worktrees, target)
+	if !ok || !wt.Locked || wt.LockReason != "keep" {
+		t.Fatalf("registration changed: %#v ok=%v", wt, ok)
 	}
 }
 

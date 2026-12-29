@@ -214,6 +214,142 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+func TestWatchResetsOnNewGeneration(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	logPath := filepath.Join(dir, "1.log")
+	oldLog := "old-" + strings.Repeat("a", 80) + "\n"
+	if err := os.WriteFile(logPath, []byte(oldLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &State{
+		Profile: "demo", Issue: "1", Branch: "fix/x", Worktree: dir, Log: logPath,
+		State: StateRunning, Generation: 1, StartedAt: time.Now().UTC(),
+	}
+	if err := WriteState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var b syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Watch(ctx, statePath, logPath, &b)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(b.String(), "old-") && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	newLog := "new-" + strings.Repeat("b", 120) + "\n"
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(newLog); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	st.Generation = 2
+	if err := WriteState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for !strings.Contains(b.String(), "new-bbbb") && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not stop")
+	}
+	if !strings.Contains(b.String(), "new-bbbb") {
+		t.Fatalf("new generation prefix was skipped: %q", b.String())
+	}
+}
+
+func buildRunBinary(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "issue-worktree")
+	cmd := exec.Command("go", "build", "-o", path, "./cmd/issue-worktree")
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go build: %v: %s", err, out)
+	}
+	return path
+}
+
+func TestStartSerializesConcurrentLaunch(t *testing.T) {
+	bin := buildRunBinary(t)
+	stateDir := t.TempDir()
+	worktree := t.TempDir()
+	statePath := StatePath(stateDir, "demo", "1")
+	logPath := LogPath(stateDir, "demo", "1")
+	lockPath := LockPath(stateDir, "demo", "1")
+	opts := StartOptions{
+		SelfPath: bin, StatePath: statePath, LogPath: logPath, LockPath: lockPath,
+		Profile: "demo", Issue: "1", Agent: "fake", Branch: "fix/x", Worktree: worktree,
+		Command: []string{"/bin/sh", "-c", "echo first; sleep 30"},
+	}
+	type result struct {
+		st  *State
+		err error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			st, err := Start(opts)
+			results <- result{st: st, err: err}
+		}()
+	}
+	close(start)
+	success := 0
+	active := 0
+	for i := 0; i < 2; i++ {
+		r := <-results
+		switch {
+		case r.err == nil:
+			success++
+		case errors.Is(r.err, ErrAlreadyActive):
+			active++
+		default:
+			t.Fatalf("unexpected start error: %v", r.err)
+		}
+	}
+	if success != 1 || active != 1 {
+		t.Fatalf("success=%d active=%d", success, active)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		data, _ := os.ReadFile(logPath)
+		if strings.Contains(string(data), "first") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first log line missing: %q", string(data))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := Stop(statePath, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for platform.GroupAlive(func() int {
+		st, _ := ReadState(statePath)
+		if st == nil {
+			return 0
+		}
+		return st.PGID
+	}()) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestWatchTailsAppendedData(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "1.log")
 	if err := os.WriteFile(logPath, []byte("first\n"), 0o600); err != nil {
@@ -223,7 +359,7 @@ func TestWatchTailsAppendedData(t *testing.T) {
 	var b syncBuffer
 	done := make(chan error, 1)
 	go func() {
-		done <- Watch(ctx, logPath, &b)
+		done <- Watch(ctx, filepath.Join(t.TempDir(), "missing-state.json"), logPath, &b)
 	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for !strings.Contains(b.String(), "first") && time.Now().Before(deadline) {

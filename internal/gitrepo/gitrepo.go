@@ -181,8 +181,12 @@ func (r *Repo) AddWorktree(dir, branch, startRef string, createBranch bool) erro
 	return err
 }
 
-func (r *Repo) UnsetUpstream(branch string) {
-	_, _ = r.run("branch", "--unset-upstream", branch)
+func (r *Repo) UnsetUpstream(branch string) error {
+	_, err := r.run("branch", "--unset-upstream", branch)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "no upstream configured") {
+		return nil
+	}
+	return err
 }
 
 // EnsureLocked locks the worktree idempotently; the reason names issue-worktree done.
@@ -196,22 +200,26 @@ func (r *Repo) EnsureLocked(dir, reason string) error {
 		return fmt.Errorf("%s is not a registered worktree", dir)
 	}
 	if wt.Locked {
-		return nil
+		if wt.LockReason == reason {
+			return nil
+		}
+		return fmt.Errorf("worktree %s is locked by another owner: %q", wt.Path, wt.LockReason)
 	}
 	_, err = r.run("worktree", "lock", "--reason", reason, wt.Path)
 	if err != nil && strings.Contains(err.Error(), "already locked") {
-		return nil
+		worktrees, rerr := r.Worktrees()
+		if rerr != nil {
+			return rerr
+		}
+		if updated, ok := FindWorktree(worktrees, dir); ok && updated.Locked && updated.LockReason == reason {
+			return nil
+		}
 	}
 	return err
 }
 
 func (r *Repo) Unlock(dir string) error {
 	_, err := r.run("worktree", "unlock", dir)
-	return err
-}
-
-func (r *Repo) Prune() error {
-	_, err := r.run("worktree", "prune")
 	return err
 }
 

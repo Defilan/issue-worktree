@@ -25,7 +25,7 @@ func ProcessesInDir(dir string) ([]int, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil && stdout.Len() == 0 {
+	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return nil, fmt.Errorf("lsof: %w: %s", err, msg)
@@ -33,7 +33,6 @@ func ProcessesInDir(dir string) ([]int, error) {
 		return nil, fmt.Errorf("lsof: %w", err)
 	}
 	want := normalizeDir(dir)
-	self := os.Getpid()
 	var pids []int
 	current := 0
 	for _, line := range strings.Split(stdout.String(), "\n") {
@@ -47,7 +46,7 @@ func ProcessesInDir(dir string) ([]int, error) {
 			}
 			continue
 		}
-		if current == 0 || current == self || !strings.HasPrefix(line, "n") {
+		if current == 0 || !strings.HasPrefix(line, "n") {
 			continue
 		}
 		if pathWithin(strings.TrimPrefix(line, "n"), want) {
