@@ -44,7 +44,7 @@ func TestDetachAndSignalGroup(t *testing.T) {
 
 func TestProcessesInDir(t *testing.T) {
 	dir := t.TempDir()
-	cmd := exec.Command("/bin/sh", "-c", "sleep 30")
+	cmd := exec.Command("sleep", "30")
 	cmd.Dir = dir
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

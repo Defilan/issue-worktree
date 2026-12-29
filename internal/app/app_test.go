@@ -521,7 +521,7 @@ func TestDoneRefusesProcessInWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := env.target("11")
-	cmd := exec.Command("/bin/sh", "-c", "sleep 30")
+	cmd := exec.Command("sleep", "30")
 	cmd.Dir = target
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
