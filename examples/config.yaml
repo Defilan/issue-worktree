@@ -1,0 +1,16 @@
+agents:
+  opencode:
+    tui: ["opencode"]
+    auto: ["opencode", "run", "--auto", "--format", "json", "{prompt}"]
+    resume: ["opencode", "--session", "{session}", "{worktree}"]
+    prompt: "Plan the fix for {repository}#{issue}."
+    prompt_clipboard: true
+    env_unset: ["OPENCODE_CONFIG"]
+    session_pattern: '"sessionID":"(ses_[^"]+)"'
+
+repos:
+  example:
+    path: ~/code/example
+    remote: origin
+    base: main
+    agent: opencode
